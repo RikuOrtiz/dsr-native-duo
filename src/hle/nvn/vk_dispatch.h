@@ -18,6 +18,7 @@
     X(vkGetPhysicalDeviceMemoryProperties)        \
     X(vkGetPhysicalDeviceQueueFamilyProperties)   \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)  \
+    X(vkGetPhysicalDeviceSurfaceSupportKHR)       \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR)       \
     X(vkGetPhysicalDeviceSurfacePresentModesKHR)  \
     X(vkEnumerateDeviceExtensionProperties)       \
