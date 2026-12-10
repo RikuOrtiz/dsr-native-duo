@@ -1736,6 +1736,8 @@ public:
         if (swapchain_ && WantFifoHold() != fifo_switched_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
         if (swapchain_) UpdatePacingMode();
         if (!EnsureSwapchain()) return;
+        // The second screen (second-screen HUD): its window and swapchain follow the Java side's window.
+        const bool second_screen = EnsureSecondSwapchain();
         // Acquire, copy and present run on the recorder after this frame's commands; the render thread goes on.
         BeginCommands();
         ProfPresentStart();
@@ -1765,6 +1767,17 @@ public:
                 last_game_h_ = game_frame->height;
             }
         }
+        // The second screen shows this frame's canvas (what the zones shown there drew), or black when none drew.
+        pj.want2 = second_screen;
+        if (second_screen && hud2_drawn_ && hud2_img_.image) {
+            Transition(hud2_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            pj.src2 = hud2_img_.image;
+            pj.sw2 = hud2_img_.width;
+            pj.sh2 = hud2_img_.height;
+        }
+        // The next frame's first draw into the canvas clears it (a load of "unwritten" content is a clear).
+        hud2_img_.written = false;
+        hud2_drawn_ = false;
         barriers_ += 2;
         pj.prof_first = ProfPresentEnd();
         pj.prof_pool = prof_pool_;
@@ -1967,11 +1980,20 @@ private:
         TouchReleaseAll();
         if (swapchain_) vkDestroySwapchainKHR(d, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
+        if (swapchain2_) vkDestroySwapchainKHR(d, swapchain2_, nullptr);
+        swapchain2_ = VK_NULL_HANDLE;
+        sc2_images_.clear();
+        sc2_ready_ = false;
+        sc2_dirty_.store(false);
+        sc2_blank_ = false;
         sc_images_.clear();
         for (auto& [a, img] : images_) kill_image(img);
         for (auto& [k, p] : parked_) kill_image(p.img);
         for (auto& [k, e] : sharp_imgs_) kill_image(e.img);
         kill_image(post_fxaa_img_);
+        kill_image(hud2_img_);
+        hud2_drawn_ = false;
+        hud2_alloc_failed_ = false;
         kill_image(post_fsr_tmp_);
         for (Retired& r : retired_) {
             for (VkImageView v : r.views) vkDestroyImageView(d, v, nullptr);
@@ -2061,11 +2083,20 @@ private:
         if (pipeline_cache_) vkDestroyPipelineCache(d, pipeline_cache_, nullptr);
         for (VkSemaphore sem : {acquire_sem_, render_sem_})
             if (sem) vkDestroySemaphore(d, sem, nullptr);
+        for (int k = 0; k < kSlots; k++) {
+            if (acquire2_sems_[k]) vkDestroySemaphore(d, acquire2_sems_[k], nullptr);
+            if (render2_sems_[k]) vkDestroySemaphore(d, render2_sems_[k], nullptr);
+            acquire2_sems_[k] = render2_sems_[k] = VK_NULL_HANDLE;
+        }
         if (pool_) vkDestroyCommandPool(d, pool_, nullptr);  // and its command buffers
         vkDestroyDevice(d, nullptr);
         device_ = VK_NULL_HANDLE;
         if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
+        if (surface2_) vkDestroySurfaceKHR(instance_, surface2_, nullptr);
+        surface2_ = VK_NULL_HANDLE;
+        window2_ = nullptr;
+        dsr::video::NoteSecondaryWindowUsed(nullptr);
         if (instance_) vkDestroyInstance(instance_, nullptr);
         instance_ = VK_NULL_HANDLE;
         // CPU-side caches: their memory back (this object is kept, with its stopped threads, but holds little).
@@ -2120,6 +2151,11 @@ private:
         int64_t frame_slot = 0;  // the refresh the frame limiter paced the frame on (0: not on the grid)
         VkQueryPool prof_pool = VK_NULL_HANDLE;  // GPU time by pass: timestamps prof_first, +1 (kProfNone: none)
         uint32_t prof_first = ~0u;
+        // The second-screen HUD (hud2): `want2` = show something on the second screen with this frame; `src2` is the
+        // canvas (in TRANSFER_SRC layout, sw2 x sh2) or none: black.
+        bool want2 = false;
+        VkImage src2 = VK_NULL_HANDLE;
+        int sw2 = 0, sh2 = 0;
     };
     int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
     void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
@@ -3025,8 +3061,12 @@ private:
         // The touch controls on top (their render pass leaves the image ready to present).
         if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         prof_end();
+        // The second screen's image (second-screen HUD): acquired without waiting, drawn in the same submission.
+        uint32_t idx2 = 0;
+        const bool present2 = RecordSecondScreen(pj, i, &idx2);
         MailboxHold();
-        SubmitSlot(i, acquire_sem_, render_sem_);
+        SubmitSlot(i, acquire_sem_, render_sem_, present2 ? acquire2_sems_[i] : VK_NULL_HANDLE,
+                   present2 ? render2_sems_[i] : VK_NULL_HANDLE);
         {
             FrameRec& fr = frame_recs_[(present_id_ + 1) % kFrameRecs];  // the ID this present gets below
             fr.id = present_id_ + 1;
@@ -3062,6 +3102,7 @@ private:
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) LOGW(kTag, "vkQueuePresentKHR failed: %d", r);
         }
+        if (present2) PresentSecondScreen(idx2, i);
     }
 
     // ======================================================================================================
@@ -3416,6 +3457,10 @@ private:
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
+        for (int k = 0; k < kSlots; k++) {  // the second screen (hud2)
+            vkCreateSemaphore(device_, &sci, nullptr, &acquire2_sems_[k]);
+            vkCreateSemaphore(device_, &sci, nullptr, &render2_sems_[k]);
+        }
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
         OpenShaderCache();
         if (dsr::GetRuntime().config.pvr_safe)
@@ -5749,7 +5794,9 @@ private:
             else CpuRelax();
         }
     }
-    void SubmitSlot(int i, VkSemaphore wait, VkSemaphore signal) {
+    // wait2 / signal2: a second semaphore each (the second screen's image, see RecordSecondScreen).
+    void SubmitSlot(int i, VkSemaphore wait, VkSemaphore signal, VkSemaphore wait2 = VK_NULL_HANDLE,
+                    VkSemaphore signal2 = VK_NULL_HANDLE) {
         Slot& sl = slots_[i];
         // The GPU writes the submission's marker last (no render pass is open here): proof that it ran it.
         if (progress_buf_) {
@@ -5758,18 +5805,24 @@ private:
         }
         if (sl.ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.ts, 1);
         vkEndCommandBuffer(cmd_);
-        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+        VkSemaphore waits[2], signals[2];
+        uint32_t nwait = 0, nsignal = 0;
+        if (wait) waits[nwait++] = wait;
+        if (wait2) waits[nwait++] = wait2;
+        if (signal) signals[nsignal++] = signal;
+        if (signal2) signals[nsignal++] = signal2;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_;
-        if (wait) {
-            si.waitSemaphoreCount = 1;
-            si.pWaitSemaphores = &wait;
-            si.pWaitDstStageMask = &stage;
+        if (nwait) {
+            si.waitSemaphoreCount = nwait;
+            si.pWaitSemaphores = waits;
+            si.pWaitDstStageMask = stages;
         }
-        if (signal) {
-            si.signalSemaphoreCount = 1;
-            si.pSignalSemaphores = &signal;
+        if (nsignal) {
+            si.signalSemaphoreCount = nsignal;
+            si.pSignalSemaphores = signals;
         }
         const auto ts = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
@@ -7483,6 +7536,7 @@ private:
         PhaseEnd phase_end{this};
         defer_copies_ = Async() && dsr::GetRuntime().config.recorder_copies;
         no_attachment_extent_ = {0, 0};
+        hud_group_cached_ = kNoGroupYet;
         if (p.count <= 0 || p.instances <= 0) return;
         if (!begin_rendering_ && !rp_fallback_) return Skip("no dynamic rendering");
         if (!st_.program[0]) return Skip("no vertex program bound");
@@ -7692,10 +7746,37 @@ private:
         // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
         // The game's frame buffers are 1920x1080 (the docked limit) with the game drawing into the render size's
         // corner: at 100% the frame is larger than the render size (only the sharp image, below 100%, is that size).
-        if (dsr::hud::Active() && HudInWorld() && !hud_splitting_ && !colors.empty() && colors[0] &&
+        if ((dsr::hud::Active() || Hud2On()) && HudInWorld() && !hud_splitting_ && !colors.empty() && colors[0] &&
             int(colors[0]->height) >= dsr::GetRuntime().config.render_height &&
             int(colors[0]->width) >= dsr::GetRuntime().config.render_width && HudSplit(p, vin))
             return;
+        // ---- second-screen HUD: a draw of a zone shown on the second screen goes into the canvas instead -----------
+        // The zone is worked out here (HudGroupOf, once: HudLayoutApply uses the answer kept in hud_group_cached_);
+        // the draw is then made as one into the canvas, like a draw into a sharp image: other target, no depth. Its
+        // viewport and scissor are set to the canvas below (Hud2Apply).
+        Image* hud2_src = nullptr;  // the game's image this draw would have gone into
+        int hud2_group = -1;
+        if (Hud2On() && HudInWorld() && !colors.empty() && colors[0] && colors[0]->type == VK_IMAGE_TYPE_2D &&
+            colors[0]->layers == 1 && colors[0]->levels == 1 &&
+            int(colors[0]->height) >= dsr::GetRuntime().config.render_height &&
+            int(colors[0]->width) >= dsr::GetRuntime().config.render_width && (st_.color.blend_enable & 1)) {
+            bool only = true;
+            for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
+            const bool needs_depth = depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test);
+            if (only && !needs_depth) {
+                const int g = HudGroupOf(p, vin);
+                hud_group_cached_ = g;
+                if (dsr::hud2::Has(g)) {
+                    if (Image* canvas = Hud2Canvas(*colors[0])) {
+                        hud2_src = colors[0];
+                        hud2_group = g;
+                        colors[0] = canvas;
+                        depth = nullptr;
+                        hud2_draws_++;
+                    }
+                }
+            }
+        }
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
@@ -7743,7 +7824,7 @@ private:
         // in the previous frame, if a draw like that came after the HUD had started there (a 2D effect taken for
         // the HUD: fire, fog walls, the bonfire rest screen draw some). Learnt again every frame.
         bool hud_may_start = true;
-        if ((sharp_w_ || fxaa_in_place_) && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+        if (!hud2_src && (sharp_w_ || fxaa_in_place_) && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
             colors[0]->height == sharp_rh_) {
             HudStart& hs = hud_start_[colors[0]->serial];
             hs.seen = true;
@@ -7755,7 +7836,7 @@ private:
             hud_may_start = !hs.prev_conflict || hs.draws > hs.prev_last_depth;
         }
         // FXAA in place (fxaa_in_place_): at the first HUD draw into a frame-size image, once a frame.
-        if (fxaa_in_place_ && !fxaa_done_ && hud_may_start && !colors.empty() && colors[0] &&
+        if (!hud2_src && fxaa_in_place_ && !fxaa_done_ && hud_may_start && !colors.empty() && colors[0] &&
             colors[0]->width == sharp_rw_ && colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D &&
             (st_.color.blend_enable & 1) &&
             !(depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test))) {
@@ -7765,7 +7846,7 @@ private:
                 FxaaInPlace(*colors[0]);
             }
         }
-        if (!adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+        if (!hud2_src && !adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
             colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D) {
             bool only = true;
             for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
@@ -8342,6 +8423,7 @@ private:
         const bool rendering_ok = EnsureRendering(colors, depth, &extent);
         first_draw_ = {};
         if (!rendering_ok) return Skip("no render target");
+        if (hud2_src) hud2_drawn_ = true;  // the canvas now holds something to present
         if (depth && fs->info.writes_depth && st_.depth.depth_write) depth->depth_exported = depth->fragdepth_written = true;
         DrawPacket d;
         d.pipeline = pipeline;
@@ -8349,7 +8431,10 @@ private:
         d.set_layouts[0] = vsl;
         d.set_layouts[1] = fsl;
         // sharp_hud: viewport, scissor and HUD box worked out for the frame's own size, then scaled to the sharp image.
-        const VkExtent2D dyn_extent = sharp_src ? VkExtent2D{uint32_t(sharp_rw_), uint32_t(sharp_rh_)} : extent;
+        // A draw into the second-screen canvas: the viewport and scissor are first worked out in the game's own image
+        // (what the game set, Hud2Apply below moves them onto the canvas).
+        const VkExtent2D dyn_extent = hud2_src ? VkExtent2D{uint32_t(hud2_src->width), uint32_t(hud2_src->height)}
+                                      : sharp_src ? VkExtent2D{uint32_t(sharp_rw_), uint32_t(sharp_rh_)} : extent;
         DynamicState(dyn_extent, modes, &d.dyn);
         // Other aspect ratios (aspect_ratio): the game lays its HUD and menus out for 1280x720 and stretches that
         // over the whole (wider or narrower) frame. Every draw made with that 1280x720 2D projection (several
@@ -8407,9 +8492,11 @@ private:
             vp.height = h;
             markers_reshaped_++;
         }
+        // A draw going into the second-screen canvas: its viewport and scissor land on the zone's place there.
+        if (hud2_src) Hud2Apply(hud2_group, hud_boxed_now, &d.dyn);
         // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
         // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
-        if (dsr::hud::Active() && HudInWorld() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
+        if (!hud2_src && dsr::hud::Active() && HudInWorld() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) >= dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
             HudLayoutApply(p, vin,
                            VkExtent2D{uint32_t(dsr::GetRuntime().config.render_width),
@@ -11103,7 +11190,8 @@ private:
     // Moves and resizes the viewport and scissor of a HUD draw in a zone the player changed. `fe` is the game's
     // frame size; the 1280x720 layout is the whole frame, or the centred 16:9 box when `boxed` (aspect_ratio).
     void HudLayoutApply(const DrawParams& p, const VertexInput& vin, VkExtent2D fe, bool boxed, DynState* dyn) {
-        const int g = HudGroupOf(p, vin);
+        // The zone may be known already (Draw's second-screen check made the measurement: one per draw).
+        const int g = hud_group_cached_ != kNoGroupYet ? hud_group_cached_ : HudGroupOf(p, vin);
         if (g < 0) return;
         const dsr::hud::Xf t = dsr::hud::Get(g);
         const float fw = float(fe.width), fh = float(fe.height);
@@ -11143,6 +11231,356 @@ private:
         dyn->vp.width *= t.size;
         dyn->vp.height *= t.size;  // may be negative (the game's Y flip): the same transform keeps it right
         hud_layout_draws_++;
+    }
+    // =====================================================================================================
+    // second-screen HUD (hud2, see hud_layout.h): the zones the player chose are drawn into a canvas image instead of
+    // the game's frame, and the canvas is presented on a window of its own (the lower screen of a dual-screen
+    // handheld). Nothing here runs unless the Java side gave a second window (dsr::video::SetSecondaryWindow) and the
+    // setting is on: the game's frame, the sharp image and the layout editor are not touched in that case.
+    // =====================================================================================================
+    static constexpr int kNoGroupYet = -2;  // hud_group_cached_: HudGroupOf was not called for this draw yet
+    int hud_group_cached_ = kNoGroupYet;
+    uint64_t hud2_draws_ = 0;
+    bool hud2_alloc_failed_ = false;
+    bool hud2_logged_[dsr::hud::kGroups] = {};
+    Image hud2_img_;           // the canvas (the format of the game's frame; kCanvasW x kCanvasH)
+    bool hud2_drawn_ = false;  // a draw went into the canvas since the last Present
+    // Whether this draw may go to the second screen: the window and its swapchain are there and the setting is on.
+    bool Hud2On() const { return sc2_ready_ && !sc2_dirty_.load(std::memory_order_relaxed) && dsr::hud2::Routing(); }
+    // The canvas for draws that would go into `src` (the game's frame); null if it cannot be made.
+    Image* Hud2Canvas(const Image& src) {
+        if (hud2_alloc_failed_) return nullptr;
+        constexpr VkFormatFeatureFlags kNeed = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        if ((src.features & kNeed) != kNeed || src.type != VK_IMAGE_TYPE_2D) {
+            hud2_alloc_failed_ = true;
+            LOGW(kTag, "second screen HUD: images of format %d cannot be drawn into and copied here: it stays on the main screen",
+                 src.nvn_format);
+            return nullptr;
+        }
+        if (hud2_img_.image && hud2_img_.vk_format != src.vk_format) {  // the game changed its frame format
+            DestroyImage(hud2_img_);
+            hud2_drawn_ = false;
+        }
+        if (!hud2_img_.image) {
+            Image img;
+            img.nvn_format = src.nvn_format;
+            img.target = kTarget2D;
+            img.vk_format = src.vk_format;
+            img.twin = src.twin;
+            img.width = dsr::hud2::kCanvasW;
+            img.height = dsr::hud2::kCanvasH;
+            img.aspect = src.aspect;
+            img.features = src.features;
+            img.type = VK_IMAGE_TYPE_2D;
+            if (!AllocImage(img, false, src.mutable_fmt, &img.image, &img.memory)) {
+                hud2_alloc_failed_ = true;
+                LOGW(kTag, "second screen HUD: the canvas image could not be allocated: it stays on the main screen");
+                return nullptr;
+            }
+            img.serial = ++image_serial_;
+            img.uid = ++image_uids_;
+            img.written = false;  // the first draw of each frame clears it
+            hud2_img_ = img;
+            LOGI(kTag, "second screen HUD: canvas %dx%d, format %d", img.width, img.height, img.nvn_format);
+        }
+        return &hud2_img_;
+    }
+    // Moves a draw of zone g (viewport and scissor, in the game's frame) onto its place on the canvas. The 1280x720
+    // layout is the whole render-size frame (the corner of the game's image), or the centred 16:9 box when `boxed`.
+    void Hud2Apply(int g, bool boxed, DynState* dyn) {
+        const dsr::hud2::Place pl = dsr::hud2::Get(g);
+        const RuntimeConfig& cfg = dsr::GetRuntime().config;
+        const float fw = float(cfg.render_width), fh = float(cfg.render_height);
+        const float bw = boxed ? float(hud_box_w_) : fw, bh = boxed ? float(hud_box_h_) : fh;
+        const float bx = boxed ? float((cfg.render_width - hud_box_w_) / 2) : 0.0f;
+        const float by = boxed ? float((cfg.render_height - hud_box_h_) / 2) : 0.0f;
+        const float kx = bw / 1280.0f, ky = bh / 720.0f;  // frame pixels per layout unit
+        const dsr::hud::Rect& zr = dsr::hud::kZoneRects[g];
+        const float sx = pl.scale / kx, sy = pl.scale / ky;  // canvas pixels per frame pixel
+        const float ox = pl.x - (bx + zr.x0 * kx) * sx, oy = pl.y - (by + zr.y0 * ky) * sy;
+        const auto mx = [&](float v) { return ox + v * sx; };
+        const auto my = [&](float v) { return oy + v * sy; };
+        // As in HudLayoutApply: a scissor the game set (menu text windows) moves with the draw; otherwise the draw
+        // is cut at the layout's own edges (the game parks hidden pieces outside the 1280x720 layout), and at the
+        // canvas's.
+        const bool custom = st_.scissor_set && st_.scissor[2] > 0 && st_.scissor[3] > 0 &&
+                            !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= cfg.render_width &&
+                              st_.scissor[3] >= cfg.render_height);
+        const float cw = float(dsr::hud2::kCanvasW), ch = float(dsr::hud2::kCanvasH);
+        float l = std::max(0.0f, mx(bx)), t = std::max(0.0f, my(by));
+        float r = std::min(cw, mx(bx + bw)), b = std::min(ch, my(by + bh));
+        const VkRect2D game_sc = dyn->sc;
+        if (custom) {
+            l = std::max(l, mx(float(game_sc.offset.x)));
+            t = std::max(t, my(float(game_sc.offset.y)));
+            r = std::min(r, mx(float(game_sc.offset.x) + float(game_sc.extent.width)));
+            b = std::min(b, my(float(game_sc.offset.y) + float(game_sc.extent.height)));
+        }
+        const int il = std::clamp(int(std::floor(l)), 0, dsr::hud2::kCanvasW);
+        const int it = std::clamp(int(std::floor(t)), 0, dsr::hud2::kCanvasH);
+        const int ir = std::clamp(int(std::ceil(r)), il, dsr::hud2::kCanvasW);
+        const int ib = std::clamp(int(std::ceil(b)), it, dsr::hud2::kCanvasH);
+        dyn->sc.offset = {il, it};
+        dyn->sc.extent = {uint32_t(ir - il), uint32_t(ib - it)};
+        dyn->vp.x = mx(dyn->vp.x);
+        dyn->vp.y = my(dyn->vp.y);
+        dyn->vp.width *= sx;
+        dyn->vp.height *= sy;  // may be negative (the game's Y flip): the same transform keeps it right
+        if (!hud2_logged_[g]) {
+            hud2_logged_[g] = true;
+            LOGI(kTag, "second screen HUD: zone %s drawn on the canvas at %.0f,%.0f, scale %.2f", dsr::hud::kDefs[g].key,
+                 pl.x, pl.y, pl.scale);
+        }
+    }
+
+    // ---- the second screen's window and swapchain (render thread, under m_) -------------------------------------
+    void* window2_ = nullptr;
+    VkSurfaceKHR surface2_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain2_ = VK_NULL_HANDLE;  // the recorder presents with it: changed only after Drain()
+    std::vector<VkImage> sc2_images_;
+    VkExtent2D sc2_extent_{};
+    bool sc2_ready_ = false;                  // render thread's view: a swapchain to present on
+    std::atomic<bool> sc2_dirty_{false};      // the recorder saw it out of date or its surface lost
+    bool sc2_failed_ = false;                 // gave up for this window (until the window changes)
+    int sc2_recreates_ = 0;
+    bool sc2_blank_ = false;                  // recorder: what the second screen shows now is black
+    uint64_t hud2_skipped_ = 0;               // frames the second screen was busy for (recorder)
+
+    void DestroySecondSwapchain(bool and_surface) {
+        Drain();  // the recorder presents with it
+        if (device_) vkDeviceWaitIdle(device_);
+        sc2_ready_ = false;
+        if (swapchain2_) vkDestroySwapchainKHR(device_, swapchain2_, nullptr);
+        swapchain2_ = VK_NULL_HANDLE;
+        sc2_images_.clear();
+        sc2_dirty_.store(false);
+        sc2_blank_ = false;
+        if (and_surface) {
+            if (surface2_) vkDestroySurfaceKHR(instance_, surface2_, nullptr);
+            surface2_ = VK_NULL_HANDLE;
+            dsr::video::NoteSecondaryWindowUsed(nullptr);  // the Java side may let its window go
+        }
+    }
+    // Follows the Java side's second window: a surface and swapchain for it while it exists. True if a swapchain is
+    // there to present on.
+    bool EnsureSecondSwapchain() {
+        void* w = dsr::video::GetSecondaryWindow();
+        if (w != window2_) {
+            if (window2_ || surface2_ || swapchain2_) DestroySecondSwapchain(true);
+            window2_ = w;
+            sc2_failed_ = false;
+            sc2_recreates_ = 0;
+            if (w) {
+                LOGI(kTag, "second screen: window %p", w);
+                dsr::video::NoteSecondaryWindowUsed(w);  // from now on the renderer holds a surface of it
+            }
+        }
+        if (!window2_ || sc2_failed_) return false;
+        if (sc2_dirty_.load() && (swapchain2_ || surface2_)) {
+            // Out of date, or its surface lost: made again from the window (the surface too, which a lost one needs).
+            if (++sc2_recreates_ > 20) {
+                LOGW(kTag, "second screen: swapchain out of date over and over: giving up on this window");
+                sc2_failed_ = true;
+                DestroySecondSwapchain(true);
+                dsr::video::NoteSecondaryWindowUsed(window2_);
+                return false;
+            }
+            DestroySecondSwapchain(true);
+            dsr::video::NoteSecondaryWindowUsed(window2_);
+        }
+        if (!surface2_) {
+            VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+            sci.window = static_cast<ANativeWindow*>(window2_);
+            const VkResult r = vkCreateAndroidSurfaceKHR(instance_, &sci, nullptr, &surface2_);
+            if (r != VK_SUCCESS) {
+                LOGW(kTag, "second screen: vkCreateAndroidSurfaceKHR failed: %d", r);
+                surface2_ = VK_NULL_HANDLE;
+                sc2_failed_ = true;
+                return false;
+            }
+        }
+        if (swapchain2_) {
+            sc2_ready_ = true;
+            return true;
+        }
+        VkBool32 supported = VK_FALSE;
+        if (vkGetPhysicalDeviceSurfaceSupportKHR(phys_, family_, surface2_, &supported) != VK_SUCCESS || !supported) {
+            LOGW(kTag, "second screen: the surface cannot be presented to by this queue family");
+            sc2_failed_ = true;
+            return false;
+        }
+        VkSurfaceCapabilitiesKHR caps;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface2_, &caps) != VK_SUCCESS) {
+            sc2_failed_ = true;
+            return false;
+        }
+        uint32_t nf = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface2_, &nf, nullptr);
+        std::vector<VkSurfaceFormatKHR> formats(nf);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface2_, &nf, formats.data());
+        if (formats.empty()) {
+            sc2_failed_ = true;
+            return false;
+        }
+        VkSurfaceFormatKHR fmt = formats[0];
+        for (const auto& f : formats)
+            if (f.format == VK_FORMAT_R8G8B8A8_UNORM) {
+                fmt = f;
+                break;
+            }
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            LOGW(kTag, "second screen: its surface cannot be copied to");
+            sc2_failed_ = true;
+            return false;
+        }
+        VkExtent2D extent = caps.currentExtent;
+        if (extent.width == UINT32_MAX) {
+            auto* aw = static_cast<ANativeWindow*>(window2_);
+            extent = {uint32_t(ANativeWindow_getWidth(aw)), uint32_t(ANativeWindow_getHeight(aw))};
+        }
+        extent.width = std::clamp(extent.width, std::max(1u, caps.minImageExtent.width), caps.maxImageExtent.width);
+        extent.height = std::clamp(extent.height, std::max(1u, caps.minImageExtent.height), caps.maxImageExtent.height);
+        // Identity transform, as for the main screen (the compositor rotates for the panel).
+        const VkSurfaceTransformFlagBitsKHR transform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                                                            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                            : caps.currentTransform;
+        VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        for (VkCompositeAlphaFlagBitsKHR a : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR})
+            if (caps.supportedCompositeAlpha & a) {
+                alpha = a;
+                break;
+            }
+        // Mailbox when there is one: the recorder acquires without waiting and skips the frame when no image is free,
+        // so this screen can never slow the game down.
+        uint32_t np = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(phys_, surface2_, &np, nullptr);
+        std::vector<VkPresentModeKHR> modes(np);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(phys_, surface2_, &np, modes.data());
+        VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+        for (VkPresentModeKHR m : modes)
+            if (m == VK_PRESENT_MODE_MAILBOX_KHR) mode = m;
+        uint32_t count = std::max(caps.minImageCount, 3u);
+        if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
+        VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        ci.surface = surface2_;
+        ci.minImageCount = count;
+        ci.imageFormat = fmt.format;
+        ci.imageColorSpace = fmt.colorSpace;
+        ci.imageExtent = extent;
+        ci.imageArrayLayers = 1;
+        ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.preTransform = transform;
+        ci.compositeAlpha = alpha;
+        ci.presentMode = mode;
+        ci.clipped = VK_TRUE;
+        VkSwapchainKHR sc = VK_NULL_HANDLE;
+        VkResult r = vkCreateSwapchainKHR(device_, &ci, nullptr, &sc);
+        if (r != VK_SUCCESS && mode != VK_PRESENT_MODE_FIFO_KHR) {
+            ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            r = vkCreateSwapchainKHR(device_, &ci, nullptr, &sc);
+        }
+        if (r != VK_SUCCESS) {
+            LOGW(kTag, "second screen: vkCreateSwapchainKHR failed: %d", r);
+            sc2_failed_ = true;
+            return false;
+        }
+        Drain();  // the recorder is idle for what follows
+        swapchain2_ = sc;
+        sc2_extent_ = extent;
+        sc2_blank_ = false;  // the first frame on a new swapchain is always presented
+        uint32_t ni = 0;
+        vkGetSwapchainImagesKHR(device_, swapchain2_, &ni, nullptr);
+        sc2_images_.resize(ni);
+        vkGetSwapchainImagesKHR(device_, swapchain2_, &ni, sc2_images_.data());
+        sc2_ready_ = true;
+        LOGI(kTag, "second screen: swapchain %ux%u, format %d, %u images, present mode %d", extent.width, extent.height,
+             fmt.format, ni, int(ci.presentMode));
+        return true;
+    }
+    // Recorder thread, in PresentSlot after the main screen's commands: acquires the second screen's next image
+    // WITHOUT waiting (a screen that is not ready is skipped for this frame) and records the canvas (or black) into
+    // it. True when the submission must wait for / signal the second screen's semaphores and PresentSecondScreen follows.
+    bool RecordSecondScreen(const PresentJob& pj, int slot, uint32_t* idx) {
+        if (!pj.want2 || sc2_dirty_.load(std::memory_order_acquire) || !swapchain2_) return false;
+        if (!pj.src2 && sc2_blank_) return false;  // black already: nothing to update
+        VkResult r = vkAcquireNextImageKHR(device_, swapchain2_, 0, acquire2_sems_[slot], VK_NULL_HANDLE, idx);
+        if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+            hud2_skipped_++;
+            return false;
+        }
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            NoteLost(r, "vkAcquireNextImageKHR (second screen)");
+            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
+                sc2_dirty_.store(true, std::memory_order_release);
+            } else {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) LOGW(kTag, "second screen: vkAcquireNextImageKHR failed: %d", r);
+            }
+            return false;
+        }
+        if (*idx >= sc2_images_.size()) return false;
+        const VkImage sc = sc2_images_[*idx];
+        CmdImageBarrier(cmd_, sc, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        // The canvas fits the screen keeping its aspect ratio (1:1 on the Thor's lower screen); black around it.
+        const int dw = int(sc2_extent_.width), dh = int(sc2_extent_.height);
+        int w = 0, h = 0;
+        if (pj.src2) {
+            w = dw;
+            h = int(int64_t(dw) * pj.sh2 / std::max(1, pj.sw2));
+            if (h > dh) {
+                h = dh;
+                w = int(int64_t(dh) * pj.sw2 / std::max(1, pj.sh2));
+            }
+            if (std::abs(w - dw) <= 1 && std::abs(h - dh) <= 1) {
+                w = dw;
+                h = dh;
+            }
+        }
+        if (!(pj.src2 && w == dw && h == dh)) {
+            const VkClearColorValue black{};
+            vkCmdClearColorImage(cmd_, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+            VkImageMemoryBarrier wb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};  // the blit writes the same image
+            wb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            wb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            wb.oldLayout = wb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            wb.srcQueueFamilyIndex = wb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            wb.image = sc;
+            wb.subresourceRange = range;
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                 nullptr, 1, &wb);
+        }
+        if (pj.src2) {
+            const int x = (dw - w) / 2, y = (dh - h) / 2;
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {pj.sw2, pj.sh2, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstOffsets[0] = {x, y, 0};
+            blit.dstOffsets[1] = {x + w, y + h, 1};
+            vkCmdBlitImage(cmd_, pj.src2, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &blit, w == pj.sw2 && h == pj.sh2 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        }
+        CmdImageBarrier(cmd_, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        sc2_blank_ = pj.src2 == VK_NULL_HANDLE;
+        return true;
+    }
+    void PresentSecondScreen(uint32_t idx, int slot) {
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &render2_sems_[slot];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain2_;
+        pi.pImageIndices = &idx;
+        const VkResult r = vkQueuePresentKHR(queue_, &pi);
+        NoteLost(r, "vkQueuePresentKHR (second screen)");
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
+            sc2_dirty_.store(true, std::memory_order_release);
+        } else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) LOGW(kTag, "second screen: vkQueuePresentKHR failed: %d", r);
+        }
     }
     bool bc_patched_ = false, bc_forced_ = false;
     bool is_mali_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
@@ -12510,6 +12948,8 @@ private:
     // record while the previous frame is still on the GPU (with two, it waited for the frame just submitted).
     static constexpr int kSlots = 4;
     Slot slots_[kSlots];
+    // The second screen (hud2): a semaphore pair per slot (each is free again once its slot's fence has signalled).
+    VkSemaphore acquire2_sems_[kSlots] = {}, render2_sems_[kSlots] = {};
     int slot_ = 0;      // render thread: the slot being filled
     int rec_slot_ = 0;  // recorder: the slot whose descriptor pools it allocates from
     // Hashed fronts of the caches above (no allocation per lookup).

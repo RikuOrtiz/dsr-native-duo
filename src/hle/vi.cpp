@@ -10,9 +10,15 @@
 namespace dsr::video {
 namespace {
 std::atomic<void*> g_window{nullptr};
+std::atomic<void*> g_window2{nullptr};       // the second screen's window (set by the Java side)
+std::atomic<void*> g_window2_used{nullptr};  // the one the renderer holds a surface of
 }
 void SetNativeWindow(void* w) { g_window.store(w); }
 void* GetNativeWindow() { return g_window.load(); }
+void SetSecondaryWindow(void* w) { g_window2.store(w); }
+void* GetSecondaryWindow() { return g_window2.load(); }
+void NoteSecondaryWindowUsed(void* w) { g_window2_used.store(w); }
+bool SecondaryWindowInUse(void* w) { return w && g_window2_used.load() == w; }
 }  // namespace dsr::video
 
 namespace {

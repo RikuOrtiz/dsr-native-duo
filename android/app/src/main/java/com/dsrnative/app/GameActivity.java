@@ -649,6 +649,7 @@ public class GameActivity extends NativeActivity {
         TouchControls.activityDestroyed(this);
         FpsCounter.activityDestroyed(this);
         SettingsMenu.activityDestroyed(this);
+        SecondScreen.activityDestroyed(this);
         super.onDestroy();
     }
 
@@ -662,6 +663,7 @@ public class GameActivity extends NativeActivity {
             else if (sStorage == 0) showStorageDialog();
         }
         hideSystemBars();
+        SecondScreen.refresh();  // the second screen follows the activity (and the hud2 setting)
     }
 
     @Override

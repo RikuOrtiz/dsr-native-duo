@@ -582,6 +582,11 @@ public final class SettingsMenu {
         lpHud2.topMargin = dp(8);
         mBody.addView(hudReset, lpHud2);
 
+        toggle("hud2", Strings.t("hud2_t"), Strings.t("hud2_n"), "1", "0", "1");
+        choice("hud2_zones", Strings.t("hud2_z_t"), null, new String[] {"tl,bl", "tl", "bl", "tl,bl,br"},
+                new String[] {Strings.t("hud2_z_both"), Strings.t("hud2_z_bars"), Strings.t("hud2_z_items"),
+                        Strings.t("hud2_z_all")}, "tl,bl");
+
         section(Strings.t("sec_quality"));
         // Settings with several levels first, then the on / off ones together.
         renderScale();  // performance mode sets 75%; it can be moved freely afterwards
@@ -2599,6 +2604,9 @@ public final class SettingsMenu {
         }
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
+            now = true;
+        } else if (key.equals("hud2") || key.equals("hud2_zones")) {
+            SecondScreen.refresh();
             now = true;
         } else if (key.equals("keep_alive")) {
             boolean on = "1".equals(value);

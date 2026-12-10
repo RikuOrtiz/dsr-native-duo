@@ -11,6 +11,7 @@
 #include <android/asset_manager.h>
 #include <android/input.h>
 #include <android/log.h>
+#include <android/native_window_jni.h>
 #include <android_native_app_glue.h>
 #include <spawn.h>
 #include <dirent.h>
@@ -649,6 +650,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "test_gpu_lost")) cfg->test_gpu_lost = v;
             else if (!strcmp(key, "hud_box")) cfg->hud_box = v != 0;
             else if (!strncmp(key, "hud_pos_", 8)) dsr::hud::SetFromSetting(key, value);  // the HUD layout (Edit HUD)
+            else if (!strncmp(key, "hud2", 4)) dsr::hud2::SetFromSetting(key, value);  // HUD on a second screen
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
@@ -1315,6 +1317,84 @@ void StartTouchControls(android_app* app) {
     }
 }
 
+// ---- the HUD on a second screen (com.dsrnative.app.SecondScreen) ------------------------------------------------------
+// Java shows a Presentation on the other display and hands over its Surface; the renderer draws the zones of the
+// `hud2_zones` setting into a swapchain of it (vk_backend.cpp, hud2). The ANativeWindow is let go only once the
+// renderer says it no longer holds a surface of it: freeing it earlier would leave the renderer a dangling window.
+ANativeWindow* g_win2 = nullptr;
+std::mutex g_win2_mutex;
+
+void JNICALL SecondScreenSet(JNIEnv* env, jclass, jobject surface) {
+    std::lock_guard<std::mutex> lock(g_win2_mutex);
+    ANativeWindow* w = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;  // takes a reference
+    if (g_win2 && g_win2 != w) {  // a new window while the old one was not taken away: the old goes first
+        dsr::video::SetSecondaryWindow(nullptr);
+        for (int i = 0; i < 300 && dsr::video::SecondaryWindowInUse(g_win2); i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!dsr::video::SecondaryWindowInUse(g_win2)) ANativeWindow_release(g_win2);
+        else LOGW(kTag, "second screen: the renderer still holds the old window; it is kept (not freed)");
+        g_win2 = nullptr;
+    } else if (g_win2 && g_win2 == w) {
+        ANativeWindow_release(w);  // the same window again: one reference is enough
+        return;
+    }
+    g_win2 = w;
+    dsr::video::SetSecondaryWindow(w);
+    LOGI(kTag, "second screen: window %p", static_cast<void*>(w));
+}
+
+void JNICALL SecondScreenClear(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_win2_mutex);
+    ANativeWindow* w = g_win2;
+    if (!w) return;
+    dsr::video::SetSecondaryWindow(nullptr);  // the renderer drops its surface at its next frame
+    for (int i = 0; i < 300 && dsr::video::SecondaryWindowInUse(w); i++)  // up to 1.5 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    g_win2 = nullptr;
+    if (dsr::video::SecondaryWindowInUse(w)) {
+        // The game is not presenting (paused, or stuck): freeing the window now could be a use after free. A leaked
+        // reference costs nothing noticeable.
+        LOGW(kTag, "second screen: the renderer still holds the window after 1.5 s; it is kept (not freed)");
+        return;
+    }
+    ANativeWindow_release(w);
+}
+
+void StartSecondScreen(android_app* app) {
+    JNIEnv* env = GlueEnv(app);
+    if (!env) return;
+    jobject activity = app->activity->clazz;
+    jclass act_cls = env->GetObjectClass(activity);
+    jmethodID get_loader = env->GetMethodID(act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject loader = env->CallObjectMethod(activity, get_loader);
+    jclass loader_cls = env->FindClass("java/lang/ClassLoader");
+    jmethodID load = env->GetMethodID(loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jstring name = env->NewStringUTF("com.dsrnative.app.SecondScreen");
+    auto cls = static_cast<jclass>(env->CallObjectMethod(loader, load, name));
+    env->DeleteLocalRef(name);
+    if (env->ExceptionCheck() || !cls) {
+        env->ExceptionClear();
+        LOGW(kTag, "second screen: class not found");
+        return;
+    }
+    const JNINativeMethod methods[] = {
+        {const_cast<char*>("nativeSet"), const_cast<char*>("(Landroid/view/Surface;)V"),
+         reinterpret_cast<void*>(&SecondScreenSet)},
+        {const_cast<char*>("nativeClear"), const_cast<char*>("()V"), reinterpret_cast<void*>(&SecondScreenClear)},
+    };
+    if (env->RegisterNatives(cls, methods, 2) != JNI_OK || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGW(kTag, "second screen: could not register natives");
+        return;
+    }
+    jmethodID attach = env->GetStaticMethodID(cls, "attach", "(Landroid/app/Activity;)V");
+    if (attach) env->CallStaticVoidMethod(cls, attach, activity);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+}
+
 // ---- controller vibration (com.dsrnative.app.Rumble) ---------------------------------------------------------
 // The game's rumble (platform::SetRumble, from nn::hid::SendVibrationValue) is passed to Rumble.set(left, right) on
 // a thread of its own: on each change, and every 100 ms while it lasts (Rumble plays pulses of 200 ms, so a
@@ -1449,6 +1529,8 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
         now = true;
     } else if (key.compare(0, 8, "hud_pos_") == 0) {  // the HUD layout editor: moved and resized zones, at once
         now = dsr::hud::SetFromSetting(key.c_str(), value.c_str());
+    } else if (key.compare(0, 4, "hud2") == 0) {  // the HUD on a second screen: the renderer follows at its next frame
+        now = dsr::hud2::SetFromSetting(key.c_str(), value.c_str());
     } else if (key == "exposure") {
         const float e = float(atof(value.c_str()));
         if (e >= 0.25f && e <= 4.0f) {
@@ -1900,6 +1982,7 @@ void StartGame(android_app* app) {
     LOGI(kTag, "game dir: %s", cfg.game_dir.c_str());
     StartTouchControls(app);
     StartRumble(app);
+    StartSecondScreen(app);
     StartSettingsMenu(app, base, cfg);
     const dsr::RuntimeConfig run_cfg = cfg;
     StartThermalWatch();
@@ -2324,6 +2407,7 @@ void android_main(android_app* app) {
         LOGI(kTag, "new activity while the game runs: touch controls, vibration and settings menu attached to it");
         StartTouchControls(app);
         StartRumble(app);
+        StartSecondScreen(app);
         StartSettingsMenu(app, g_start.base, g_start.cfg);
     }
     while (!app->destroyRequested) {

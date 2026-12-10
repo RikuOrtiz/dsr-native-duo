@@ -201,3 +201,138 @@ inline bool SetFromSetting(const char* setting, const char* value) {
 }
 
 }  // namespace dsr::hud
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Second-screen HUD (dual-screen handhelds such as the AYN Thor). The zones above (life / stamina bars, equipped items,
+// souls, boss bar) can be drawn on the second screen instead of the game's: their draws go into a "canvas" image
+// (kCanvasW x kCanvasH, the size of the Thor's lower screen; any other screen shows it with bars) that the renderer
+// presents on a surface of its own, and they are no longer drawn on the game's screen.
+//
+//   hud2        = 0 / 1               master switch (the second screen window itself is made by the Java side)
+//   hud2_zones  = tl,bl               which zones go to the second screen (tl tr bl br bc, or "none")
+//   hud2_pos_tl = x,y,scale           where a zone's top left corner lands on the canvas (canvas pixels) and how many
+//                                     canvas pixels one 1280x720 layout unit takes (1.8 by default); optional
+//
+// A zone shown on the canvas is the same part of the game's layout as the zone rectangle in hud::kZoneRects: its left /
+// top edge is `x,y` on the canvas; what the game parks outside the layout's left / top edge is cut off.
+//
+// Written by the settings code (any thread), read by the renderer for every HUD draw: plain atomics, no locks.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace dsr::hud2 {
+
+constexpr int kCanvasW = 1240, kCanvasH = 1080;
+constexpr float kScaleMin = 0.5f, kScaleMax = 4.0f;
+constexpr float kMargin = 24.0f;         // canvas pixels between a default placement and the canvas edge
+constexpr float kDefaultScale = 1.8f;
+
+struct Place {
+    float x, y, scale;
+};
+
+namespace detail {
+constexpr float ZoneW(int g) { return hud::kZoneRects[g].x1 - hud::kZoneRects[g].x0; }
+constexpr float ZoneH(int g) { return hud::kZoneRects[g].y1 - hud::kZoneRects[g].y0; }
+// Each zone keeps the corner of the screen it has in the game: top zones at the top, bottom ones at the bottom.
+constexpr Place DefaultPlace(int g) {
+    const float w = ZoneW(g) * kDefaultScale, h = ZoneH(g) * kDefaultScale;
+    switch (g) {
+        case 0: return {kMargin, kMargin, kDefaultScale};                                              // tl
+        case 1: return {float(kCanvasW) - kMargin - w, kMargin, kDefaultScale};                        // tr
+        case 2: return {kMargin, float(kCanvasH) - kMargin - h, kDefaultScale};                        // bl
+        case 3: return {float(kCanvasW) - kMargin - w, float(kCanvasH) - kMargin - h, kDefaultScale};  // br
+        default: return {(float(kCanvasW) - w) * 0.5f, float(kCanvasH) - kMargin - h, kDefaultScale};  // bc
+    }
+}
+struct State {
+    std::atomic<bool> on{true};  // the renderer also needs a second screen: without one nothing changes
+    std::atomic<unsigned> mask{(1u << 0) | (1u << 2)};  // tl + bl
+    std::atomic<float> x[hud::kGroups], y[hud::kGroups], scale[hud::kGroups];
+    State() {
+        for (int i = 0; i < hud::kGroups; i++) {
+            const Place p = DefaultPlace(i);
+            x[i].store(p.x);
+            y[i].store(p.y);
+            scale[i].store(p.scale);
+        }
+    }
+};
+inline State& S() {
+    static State s;
+    return s;
+}
+}  // namespace detail
+
+/** Whether the second-screen HUD is switched on and has a zone to show (the renderer also needs the second screen). */
+inline bool Routing() {
+    detail::State& s = detail::S();
+    return s.on.load(std::memory_order_relaxed) && s.mask.load(std::memory_order_relaxed) != 0;
+}
+/** Whether zone g is shown on the second screen. */
+inline bool Has(int g) {
+    return g >= 0 && g < hud::kGroups && (detail::S().mask.load(std::memory_order_relaxed) >> g & 1u) != 0;
+}
+inline Place Get(int g) {
+    detail::State& s = detail::S();
+    return {s.x[g].load(std::memory_order_relaxed), s.y[g].load(std::memory_order_relaxed),
+            s.scale[g].load(std::memory_order_relaxed)};
+}
+
+/** "tl,bl" -> mask; "none" or empty -> 0. False if a name is not a zone (nothing changes then). */
+inline bool ParseZones(const char* text, unsigned* mask) {
+    unsigned m = 0;
+    const char* p = text ? text : "";
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        const char* e = p;
+        while (*e && *e != ',' && *e != ' ') e++;
+        const size_t n = size_t(e - p);
+        if (n == 0) break;
+        if (n == 4 && !strncmp(p, "none", 4)) {
+            // no zones
+        } else {
+            int g = -1;
+            for (int i = 0; i < hud::kGroups; i++)
+                if (strlen(hud::kDefs[i].key) == n && !strncmp(p, hud::kDefs[i].key, n)) g = i;
+            if (g < 0) return false;
+            m |= 1u << g;
+        }
+        p = e;
+    }
+    *mask = m;
+    return true;
+}
+
+/** Applies a settings key (hud2, hud2_zones, hud2_pos_<zone>). False if the key or its text is not understood. */
+inline bool SetFromSetting(const char* setting, const char* value) {
+    detail::State& s = detail::S();
+    if (!strcmp(setting, "hud2")) {
+        s.on.store(value && atoi(value) != 0);
+        return true;
+    }
+    if (!strcmp(setting, "hud2_zones")) {
+        unsigned m = 0;
+        if (!ParseZones(value, &m)) return false;
+        s.mask.store(m);
+        return true;
+    }
+    static constexpr char kPrefix[] = "hud2_pos_";
+    if (strncmp(setting, kPrefix, sizeof(kPrefix) - 1) != 0) return false;
+    int g = -1;
+    for (int i = 0; i < hud::kGroups; i++)
+        if (!strcmp(setting + sizeof(kPrefix) - 1, hud::kDefs[i].key)) g = i;
+    if (g < 0) return false;
+    Place p = detail::DefaultPlace(g);
+    if (value && *value) {
+        float x = 0, y = 0, sc = p.scale;
+        if (sscanf(value, "%f,%f,%f", &x, &y, &sc) < 2) return false;  // the scale may be left out
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(sc)) return false;
+        p = {std::clamp(x, -float(kCanvasW), 2.0f * kCanvasW), std::clamp(y, -float(kCanvasH), 2.0f * kCanvasH),
+             std::clamp(sc, kScaleMin, kScaleMax)};
+    }
+    s.x[g].store(p.x);
+    s.y[g].store(p.y);
+    s.scale[g].store(p.scale);
+    return true;
+}
+
+}  // namespace dsr::hud2
