@@ -209,7 +209,7 @@ inline bool SetFromSetting(const char* setting, const char* value) {
 // presents on a surface of its own, and they are no longer drawn on the game's screen.
 //
 //   hud2        = 0 / 1               master switch (the second screen window itself is made by the Java side)
-//   hud2_bg     = RRGGBB              the canvas background colour (hex, default 14141a)
+//   hud2_bg     = 000000 / stone / RRGGBB   the background: black (OLED, default), a dark stone texture, or a colour (hex)
 //   hud2_zones  = tl,bl,br            which zones go to the second screen (tl tr bl br bc, or "none")
 //   hud2_pos_tl = x,y,scale           where a zone's top left corner lands on the canvas (canvas pixels) and how many
 //                                     canvas pixels one 1280x720 layout unit takes (1.8 by default); optional
@@ -234,10 +234,19 @@ struct Place {
 // the centre of its four slots and their half size. The cross is not at the zone's middle: the game keeps it near the
 // zone's left side, so the default place of the zone centres the CROSS (kCrossCentreX), not the zone, on the canvas.
 // Measured on a Thor at scale 1.8.
-constexpr float kCrossCentreX = 240.0f;
-constexpr float kSlotCx[4] = {240.0f, 240.0f, 157.0f, 325.0f};  // up, down, left, right
-constexpr float kSlotCy[4] = {433.0f, 553.0f, 483.0f, 483.0f};
-constexpr float kSlotHalfW = 41.0f, kSlotHalfH = 46.0f;
+// Measured on a Thor (second-screen screenshot at scale 1.8, place 188,480).
+constexpr float kCrossCentreX = 231.5f;   // the middle of the cross
+constexpr float kCrossCentreY = 543.5f;   // the middle of the cross with the item name and count under it
+constexpr float kSlotCx[4] = {231.5f, 231.5f, 138.0f, 326.0f};  // up, down, left, right
+constexpr float kSlotCy[4] = {471.0f, 590.0f, 524.0f, 524.0f};
+constexpr float kSlotHalfW = 46.0f;
+constexpr float kSlotHalfH[4] = {56.0f, 60.0f, 55.0f, 55.0f};
+// The life / stamina bars: the left edge and top of their ring in zone tl; the souls counter's right and bottom edge in
+// zone br (layout units).
+constexpr float kBarsLeftX = 80.0f, kBarsTopY = 58.0f;
+constexpr float kSoulsRightX = 1182.0f, kSoulsBottomY = 670.0f;
+// Default sizes: the items cross is shown larger than the rest (it is what the player touches).
+constexpr float kCrossScale = 2.2f;
 
 namespace detail {
 constexpr float ZoneW(int g) { return hud::kZoneRects[g].x1 - hud::kZoneRects[g].x0; }
@@ -246,18 +255,22 @@ constexpr float ZoneH(int g) { return hud::kZoneRects[g].y1 - hud::kZoneRects[g]
 constexpr Place DefaultPlace(int g) {
     const float w = ZoneW(g) * kDefaultScale, h = ZoneH(g) * kDefaultScale;
     switch (g) {
-        case 0: return {kMargin, kMargin, kDefaultScale};                                              // tl
+        case 0: return {30.0f - kBarsLeftX * kDefaultScale, 28.0f - kBarsTopY * kDefaultScale, kDefaultScale};  // tl: bars in the corner
         case 1: return {float(kCanvasW) - kMargin - w, kMargin, kDefaultScale};                        // tr
-        case 2: return {float(kCanvasW) * 0.5f - kCrossCentreX * kDefaultScale, float(kCanvasH) - kMargin - h,
-                        kDefaultScale};                                                                  // bl: cross centred
-        case 3: return {float(kCanvasW) - kMargin - w, float(kCanvasH) - kMargin - h, kDefaultScale};  // br
+        case 2:  // bl: the cross (with its item name) in the middle of the screen
+            return {float(kCanvasW) * 0.5f - kCrossCentreX * kCrossScale,
+                    float(kCanvasH) * 0.5f + 10.0f - (kCrossCentreY - hud::kZoneRects[2].y0) * kCrossScale, kCrossScale};
+        case 3:  // br: the souls counter in the bottom right corner
+            return {float(kCanvasW) - kMargin - (kSoulsRightX - hud::kZoneRects[3].x0) * kDefaultScale,
+                    float(kCanvasH) - kMargin - (kSoulsBottomY - hud::kZoneRects[3].y0) * kDefaultScale, kDefaultScale};
         default: return {(float(kCanvasW) - w) * 0.5f, float(kCanvasH) - kMargin - h, kDefaultScale};  // bc
     }
 }
 struct State {
     std::atomic<bool> on{true};  // the renderer also needs a second screen: without one nothing changes
     std::atomic<unsigned> mask{(1u << 0) | (1u << 2) | (1u << 3)};  // tl + bl + br (bars, items, souls)
-    std::atomic<uint32_t> bg{0x14141au};                              // canvas background, 0xRRGGBB
+    std::atomic<uint32_t> bg{0x000000u};                              // canvas background, 0xRRGGBB (OLED black)
+    std::atomic<bool> stone{false};                                   // the stone texture instead of a plain colour
     std::atomic<float> x[hud::kGroups], y[hud::kGroups], scale[hud::kGroups];
     State() {
         for (int i = 0; i < hud::kGroups; i++) {
@@ -286,6 +299,8 @@ inline void Background(float rgb[3]) {
     rgb[1] = float((c >> 8) & 0xFF) / 255.0f;
     rgb[2] = float(c & 0xFF) / 255.0f;
 }
+/** Whether the background is the stone texture (bg is then its average colour, for when nothing is drawn). */
+inline bool Stone() { return detail::S().stone.load(std::memory_order_relaxed); }
 /** Where the four item slots (up, down, left, right) are on the canvas: out[i] = {x0, y0, x1, y1}, canvas pixels. */
 inline void ItemSlots(float out[4][4]);
 /** Whether zone g is shown on the second screen. */
@@ -303,9 +318,9 @@ inline void ItemSlots(float out[4][4]) {
     const hud::Rect& zr = hud::kZoneRects[2];
     for (int i = 0; i < 4; i++) {
         out[i][0] = pl.x + (kSlotCx[i] - kSlotHalfW - zr.x0) * pl.scale;
-        out[i][1] = pl.y + (kSlotCy[i] - kSlotHalfH - zr.y0) * pl.scale;
+        out[i][1] = pl.y + (kSlotCy[i] - kSlotHalfH[i] - zr.y0) * pl.scale;
         out[i][2] = pl.x + (kSlotCx[i] + kSlotHalfW - zr.x0) * pl.scale;
-        out[i][3] = pl.y + (kSlotCy[i] + kSlotHalfH - zr.y0) * pl.scale;
+        out[i][3] = pl.y + (kSlotCy[i] + kSlotHalfH[i] - zr.y0) * pl.scale;
     }
 }
 
@@ -342,10 +357,16 @@ inline bool SetFromSetting(const char* setting, const char* value) {
         return true;
     }
     if (!strcmp(setting, "hud2_bg")) {
+        if (value && !strcmp(value, "stone")) {
+            s.bg.store(0x1c1c1cu);
+            s.stone.store(true);
+            return true;
+        }
         char* end = nullptr;
         const unsigned long v = value ? strtoul(value, &end, 16) : 0;
         if (!value || end == value || v > 0xFFFFFFul) return false;
         s.bg.store(uint32_t(v));
+        s.stone.store(false);
         return true;
     }
     if (!strcmp(setting, "hud2_zones")) {

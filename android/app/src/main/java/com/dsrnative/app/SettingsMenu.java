@@ -582,13 +582,13 @@ public final class SettingsMenu {
         lpHud2.topMargin = dp(8);
         mBody.addView(hudReset, lpHud2);
 
+        section(Strings.t("sec_hud2"));
         toggle("hud2", Strings.t("hud2_t"), Strings.t("hud2_n"), "1", "0", "1");
         choice("hud2_zones", Strings.t("hud2_z_t"), null, new String[] {"tl,bl,br", "tl,bl", "tl", "bl"},
                 new String[] {Strings.t("hud2_z_all"), Strings.t("hud2_z_both"), Strings.t("hud2_z_bars"),
                         Strings.t("hud2_z_items")}, "tl,bl,br");
-        choice("hud2_bg", Strings.t("hud2_bg_t"), null, new String[] {"14141a", "000000", "1a0f0c", "0f1620"},
-                new String[] {Strings.t("hud2_bg_dark"), Strings.t("hud2_bg_black"), Strings.t("hud2_bg_ember"),
-                        Strings.t("hud2_bg_slate")}, "14141a");
+        choice("hud2_bg", Strings.t("hud2_bg_t"), null, new String[] {"000000", "stone", "14141a"},
+                new String[] {Strings.t("hud2_bg_black"), Strings.t("hud2_bg_stone"), Strings.t("hud2_bg_dark")}, "000000");
 
         section(Strings.t("sec_quality"));
         // Settings with several levels first, then the on / off ones together.

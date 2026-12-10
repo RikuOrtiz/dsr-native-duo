@@ -1992,6 +1992,11 @@ private:
         for (auto& [k, e] : sharp_imgs_) kill_image(e.img);
         kill_image(post_fxaa_img_);
         kill_image(hud2_img_);
+        if (hud2_bg_buf_) vkDestroyBuffer(d, hud2_bg_buf_, nullptr);
+        if (hud2_bg_mem_) vkFreeMemory(d, hud2_bg_mem_, nullptr);
+        hud2_bg_buf_ = VK_NULL_HANDLE;
+        hud2_bg_mem_ = VK_NULL_HANDLE;
+        hud2_bg_failed_ = false;
         hud2_drawn_ = false;
         hud2_alloc_failed_ = false;
         kill_image(post_fsr_tmp_);
@@ -6942,7 +6947,7 @@ private:
                 a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 a.loadOp = c->written ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
                 // See PassCoverage: a target the pass's first draw covers is not loaded.
-                if (covered[ci] && c->written && !clear_on_load) {
+                if (covered[ci] && c->written && !clear_on_load && c != &hud2_img_) {
                     a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                     loads_skipped_++;
                 }
@@ -7769,6 +7774,7 @@ private:
                 hud_group_cached_ = g;
                 if (dsr::hud2::Has(g)) {
                     if (Image* canvas = Hud2Canvas(*colors[0])) {
+                        if (!canvas->written && dsr::hud2::Stone()) Hud2FillBackdrop(*canvas);
                         hud2_src = colors[0];
                         hud2_group = g;
                         colors[0] = canvas;
@@ -11244,6 +11250,9 @@ private:
     uint64_t hud2_draws_ = 0;
     bool hud2_alloc_failed_ = false;
     bool hud2_logged_[dsr::hud::kGroups] = {};
+    VkBuffer hud2_bg_buf_ = VK_NULL_HANDLE;  // the stone background (kCanvasW x kCanvasH x 4 bytes), copied into the canvas
+    VkDeviceMemory hud2_bg_mem_ = VK_NULL_HANDLE;
+    bool hud2_bg_failed_ = false;
     Image hud2_img_;           // the canvas (the format of the game's frame; kCanvasW x kCanvasH)
     bool hud2_drawn_ = false;  // a draw went into the canvas since the last Present
     // Whether this draw may go to the second screen: the window and its swapchain are there and the setting is on.
@@ -11291,6 +11300,93 @@ private:
         hud2_img_.clear_value.color.float32[2] = bg[2];
         hud2_img_.clear_value.color.float32[3] = 1.0f;
         return &hud2_img_;
+    }
+    // A dark stone texture like the Dark Souls 2 menus' (mottled grey, darker towards the edges), made once.
+    static void Hud2MakeStone(uint8_t* px, int w, int h) {
+        const auto hash = [](uint32_t x, uint32_t y, uint32_t s) {
+            uint32_t n = x * 374761393u + y * 668265263u + s * 2246822519u;
+            n = (n ^ (n >> 13)) * 1274126177u;
+            return n ^ (n >> 16);
+        };
+        const auto rnd = [&](int x, int y, uint32_t s) { return float(hash(uint32_t(x), uint32_t(y), s) & 0xFFFF) / 65535.0f; };
+        const auto vnoise = [&](float fx, float fy, uint32_t s) {
+            const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
+            float tx = fx - float(x0), ty = fy - float(y0);
+            tx = tx * tx * (3.0f - 2.0f * tx);
+            ty = ty * ty * (3.0f - 2.0f * ty);
+            const float a = rnd(x0, y0, s), b = rnd(x0 + 1, y0, s), c = rnd(x0, y0 + 1, s), d = rnd(x0 + 1, y0 + 1, s);
+            return (a + (b - a) * tx) + ((c + (d - c) * tx) - (a + (b - a) * tx)) * ty;
+        };
+        for (int y = 0; y < h; y++) {
+            const float v = (float(y) + 0.5f) / float(h) * 2.0f - 1.0f;
+            for (int x = 0; x < w; x++) {
+                const float u = (float(x) + 0.5f) / float(w) * 2.0f - 1.0f;
+                const float r2 = (u * u + v * v) * 0.5f;  // 0 in the middle, 1 in the corners
+                float g = 8.0f + 36.0f * (1.0f - 0.7f * r2);
+                g += (vnoise(float(x) / 110.0f, float(y) / 110.0f, 1) - 0.5f) * 22.0f;
+                g += (vnoise(float(x) / 28.0f, float(y) / 28.0f, 2) - 0.5f) * 10.0f;
+                g += (rnd(x, y, 7) - 0.5f) * 5.0f;
+                const uint8_t c = uint8_t(std::clamp(g, 0.0f, 255.0f));
+                uint8_t* p = px + (size_t(y) * size_t(w) + size_t(x)) * 4;
+                p[0] = p[1] = p[2] = c;  // grey: the same in RGBA and BGRA
+                p[3] = 255;
+            }
+        }
+    }
+    // Stone background: the canvas gets the texture instead of a plain clear at its first draw of a frame. Not done (the
+    // plain colour stays) for formats that are not four bytes a pixel, or when the buffer cannot be made.
+    void Hud2FillBackdrop(Image& img) {
+        if (hud2_bg_failed_) return;
+        switch (img.vk_format) {
+            case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: break;
+            default: hud2_bg_failed_ = true; return;
+        }
+        constexpr int W = dsr::hud2::kCanvasW, H = dsr::hud2::kCanvasH;
+        if (!hud2_bg_buf_) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = VkDeviceSize(W) * H * 4;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            if (vkCreateBuffer(device_, &bci, nullptr, &hud2_bg_buf_) != VK_SUCCESS) {
+                hud2_bg_buf_ = VK_NULL_HANDLE;
+                hud2_bg_failed_ = true;
+                return;
+            }
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(device_, hud2_bg_buf_, &req);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex =
+                FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            void* ptr = nullptr;
+            if (vkAllocateMemory(device_, &ai, nullptr, &hud2_bg_mem_) != VK_SUCCESS ||
+                vkBindBufferMemory(device_, hud2_bg_buf_, hud2_bg_mem_, 0) != VK_SUCCESS ||
+                vkMapMemory(device_, hud2_bg_mem_, 0, VK_WHOLE_SIZE, 0, &ptr) != VK_SUCCESS || !ptr) {
+                if (hud2_bg_mem_) vkFreeMemory(device_, hud2_bg_mem_, nullptr);
+                vkDestroyBuffer(device_, hud2_bg_buf_, nullptr);
+                hud2_bg_mem_ = VK_NULL_HANDLE;
+                hud2_bg_buf_ = VK_NULL_HANDLE;
+                hud2_bg_failed_ = true;
+                return;
+            }
+            Hud2MakeStone(static_cast<uint8_t*>(ptr), W, H);
+            vkUnmapMemory(device_, hud2_bg_mem_);  // coherent memory: the texture is there for the GPU
+            LOGI(kTag, "second screen HUD: stone background made");
+        }
+        EndRendering();
+        const VkImageLayout dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        if (img.layout != dst) {
+            RawBarrier(img.image, img.aspect, img.layout, dst, 1, 1);
+            img.layout = dst;
+            img.attach_unsynced = false;
+        }
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {uint32_t(W), uint32_t(H), 1};
+        Rec([buf = hud2_bg_buf_, image = img.image, c](VkCommandBuffer cb) {
+            vkCmdCopyBufferToImage(cb, buf, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        });
+        img.written = true;  // the pass that follows loads the texture
     }
     // Moves a draw of zone g (viewport and scissor, in the game's frame) onto its place on the canvas. The 1280x720
     // layout is the whole render-size frame (the corner of the game's image), or the centred 16:9 box when `boxed`.
