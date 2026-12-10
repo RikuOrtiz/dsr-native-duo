@@ -6950,6 +6950,7 @@ private:
                     a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                     a.clearValue = c->clear_value;
                 }
+                if (c == &hud2_img_) a.clearValue = c->clear_value;  // the second screen's background colour
                 a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 c->attach_unsynced = true;
                 c->attach_gen++;
@@ -11283,6 +11284,12 @@ private:
             hud2_img_ = img;
             LOGI(kTag, "second screen HUD: canvas %dx%d, format %d", img.width, img.height, img.nvn_format);
         }
+        float bg[3];
+        dsr::hud2::Background(bg);  // the canvas is cleared to the background (opaque) at its first draw of a frame
+        hud2_img_.clear_value.color.float32[0] = bg[0];
+        hud2_img_.clear_value.color.float32[1] = bg[1];
+        hud2_img_.clear_value.color.float32[2] = bg[2];
+        hud2_img_.clear_value.color.float32[3] = 1.0f;
         return &hud2_img_;
     }
     // Moves a draw of zone g (viewport and scissor, in the game's frame) onto its place on the canvas. The 1280x720
@@ -11539,7 +11546,9 @@ private:
             }
         }
         if (!(pj.src2 && w == dw && h == dh)) {
-            const VkClearColorValue black{};
+            VkClearColorValue black{};  // the background colour (black around the canvas when it does not fill the screen)
+            dsr::hud2::Background(black.float32);
+            black.float32[3] = 1.0f;
             vkCmdClearColorImage(cmd_, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
             VkImageMemoryBarrier wb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};  // the blit writes the same image
             wb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

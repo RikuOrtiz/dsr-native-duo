@@ -11,7 +11,9 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.Display;
 import android.view.SurfaceHolder;
+import android.view.MotionEvent;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 
@@ -43,6 +45,64 @@ final class SecondScreen {
 
     /** Takes the surface away from the renderer and waits until it let go. Returns after at most a couple of seconds. */
     private static native void nativeClear();
+
+    /** The item cross held by touch: bits 1 up, 2 down, 4 left, 8 right (the D-pad). */
+    private static native void nativeButtons(int mask);
+
+    /** The four item slots on the canvas {x0,y0,x1,y1} (up, down, left, right), then the canvas width and height. */
+    private static native float[] nativeSlots();
+
+    // Touch: each finger holds the slot it is on (several fingers: several slots).
+    private static final int MAX_POINTERS = 10;
+    private static final int[] sHeldBy = new int[MAX_POINTERS];  // pointer id -> slot bit (0 = none)
+
+    private static int slotAt(float[] s, float tx, float ty, int vw, int vh) {
+        // The canvas is shown as large as fits, in the middle (as the renderer does).
+        final float cw = s[16], ch = s[17];
+        final float k = Math.min(vw / cw, vh / ch);
+        final float ox = (vw - cw * k) / 2f, oy = (vh - ch * k) / 2f;
+        final float x = (tx - ox) / k, y = (ty - oy) / k;
+        for (int i = 0; i < 4; i++)
+            if (x >= s[i * 4] && x <= s[i * 4 + 2] && y >= s[i * 4 + 1] && y <= s[i * 4 + 3]) return 1 << i;
+        return 0;
+    }
+
+    private static boolean onTouch(View v, MotionEvent e) {
+        final int action = e.getActionMasked();
+        try {
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_MOVE) {
+                float[] s = nativeSlots();
+                if (s == null || s.length < 18) return true;
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    int id = e.getPointerId(i);
+                    if (id >= MAX_POINTERS) continue;
+                    // A finger that was already holding a slot only changes it when it moves into another slot.
+                    sHeldBy[id] = slotAt(s, e.getX(i), e.getY(i), v.getWidth(), v.getHeight());
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                java.util.Arrays.fill(sHeldBy, 0);
+            } else if (action == MotionEvent.ACTION_POINTER_UP) {
+                int id = e.getPointerId(e.getActionIndex());
+                if (id < MAX_POINTERS) sHeldBy[id] = 0;
+            }
+            int mask = 0;
+            for (int b : sHeldBy) mask |= b;
+            nativeButtons(mask);
+        } catch (UnsatisfiedLinkError err) {
+            // native code not ready
+        }
+        return true;
+    }
+
+    private static void releaseTouch() {
+        java.util.Arrays.fill(sHeldBy, 0);
+        try {
+            nativeButtons(0);
+        } catch (UnsatisfiedLinkError err) {
+            // native code not ready
+        }
+    }
 
     /** The setting (default on: it only matters when a second display exists). */
     private static boolean wanted() {
@@ -124,8 +184,12 @@ final class SecondScreen {
                 protected void onCreate(Bundle b) {
                     super.onCreate(b);
                     Window w = getWindow();
-                    if (w != null) w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    if (w != null) {
+                        w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+                    }
                     SurfaceView sv = new SurfaceView(getContext());
+                    sv.setOnTouchListener(SecondScreen::onTouch);
                     sv.getHolder().addCallback(new SurfaceHolder.Callback() {
                         @Override public void surfaceCreated(SurfaceHolder h) {
                             Log.i(TAG, "second screen: surface created");
@@ -136,10 +200,23 @@ final class SecondScreen {
                         }
                         @Override public void surfaceDestroyed(SurfaceHolder h) {
                             Log.i(TAG, "second screen: surface destroyed");
+                            releaseTouch();
                             try { nativeClear(); } catch (UnsatisfiedLinkError e) { Log.w(TAG, "second screen: native code not ready", e); }
                         }
                     });
                     setContentView(sv);
+                    hideBars();  // the navigation buttons of this display, where the system lets a window hide them
+                }
+
+                private void hideBars() {
+                    Window w = getWindow();
+                    if (w != null) GameActivity.hideBars(w, true);
+                }
+
+                @Override
+                public void onWindowFocusChanged(boolean hasFocus) {
+                    super.onWindowFocusChanged(hasFocus);
+                    if (hasFocus) hideBars();
                 }
             };
             p.show();
@@ -156,6 +233,7 @@ final class SecondScreen {
     /** Takes the second screen down (the surface goes with it: surfaceDestroyed lets the renderer let go first). */
     static void hide() {
         Presentation p = sPresentation;
+        releaseTouch();
         sPresentation = null;
         sDisplayShown = null;
         if (p != null) {

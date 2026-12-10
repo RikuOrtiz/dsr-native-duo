@@ -22,6 +22,8 @@ struct PadState {
 void SetPad(const PadState& s);
 // Touch controls (merged with the controller): buttons held and the on-screen sticks (-1..1, +y = up).
 void SetTouch(uint64_t buttons, float lx, float ly, float rx, float ry);
+// The second screen's touch items (HUD cross): buttons held, merged like the touch controls' (thread-safe).
+void SetSecondScreenButtons(uint64_t buttons);
 // touch_camera_mode = swipe; true while it is (the touch right stick is non-zero in that mode).
 void SetTouchSwipe(bool on);
 bool TouchSwipeActive();

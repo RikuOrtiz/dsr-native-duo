@@ -19,6 +19,7 @@ namespace {
 std::mutex g_mutex;
 PadState g_state;
 uint64_t g_touch_buttons = 0;
+std::atomic<uint64_t> g_second_buttons{0};
 float g_touch_lx = 0, g_touch_ly = 0, g_touch_rx = 0, g_touch_ry = 0;
 int32_t ToStick(float v) { return int32_t(std::lround(std::max(-1.0f, std::min(1.0f, v)) * 32767.0f)); }
 // Touch camera (swipe mode): the game's pad code turns a stick into value * 2 / 65535 with no limit (main+0x81a698,
@@ -40,6 +41,7 @@ void SetTouch(uint64_t buttons, float lx, float ly, float rx, float ry) {
     g_touch_rx = rx;
     g_touch_ry = ry;
 }
+void SetSecondScreenButtons(uint64_t buttons) { g_second_buttons.store(buttons, std::memory_order_relaxed); }
 std::atomic<bool> g_touch_swipe{true};  // touch_camera_mode defaults to swipe
 void SetTouchSwipe(bool on) { g_touch_swipe = on; }
 bool TouchSwipeActive() {
@@ -51,7 +53,7 @@ PadState GetPad(int64_t* sampling) {
     if (sampling) *sampling = dsr::hle::os::NowNs() / 4'000'000;  // ~250 Hz sampling counter
     std::lock_guard<std::mutex> lk(g_mutex);
     PadState s = g_state;
-    s.buttons |= g_touch_buttons;
+    s.buttons |= g_touch_buttons | g_second_buttons.load(std::memory_order_relaxed);
     if (g_touch_lx != 0 || g_touch_ly != 0) {
         s.lx = ToStick(g_touch_lx);
         s.ly = ToStick(g_touch_ly);

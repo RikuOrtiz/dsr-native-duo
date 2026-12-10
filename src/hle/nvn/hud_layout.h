@@ -209,7 +209,8 @@ inline bool SetFromSetting(const char* setting, const char* value) {
 // presents on a surface of its own, and they are no longer drawn on the game's screen.
 //
 //   hud2        = 0 / 1               master switch (the second screen window itself is made by the Java side)
-//   hud2_zones  = tl,bl               which zones go to the second screen (tl tr bl br bc, or "none")
+//   hud2_bg     = RRGGBB              the canvas background colour (hex, default 14141a)
+//   hud2_zones  = tl,bl,br            which zones go to the second screen (tl tr bl br bc, or "none")
 //   hud2_pos_tl = x,y,scale           where a zone's top left corner lands on the canvas (canvas pixels) and how many
 //                                     canvas pixels one 1280x720 layout unit takes (1.8 by default); optional
 //
@@ -229,6 +230,15 @@ struct Place {
     float x, y, scale;
 };
 
+// The equipped-items cross (zone bl: up = spell, left / right = hand items, down = item), in 1280x720 layout units:
+// the centre of its four slots and their half size. The cross is not at the zone's middle: the game keeps it near the
+// zone's left side, so the default place of the zone centres the CROSS (kCrossCentreX), not the zone, on the canvas.
+// Measured on a Thor at scale 1.8.
+constexpr float kCrossCentreX = 240.0f;
+constexpr float kSlotCx[4] = {240.0f, 240.0f, 157.0f, 325.0f};  // up, down, left, right
+constexpr float kSlotCy[4] = {433.0f, 553.0f, 483.0f, 483.0f};
+constexpr float kSlotHalfW = 41.0f, kSlotHalfH = 46.0f;
+
 namespace detail {
 constexpr float ZoneW(int g) { return hud::kZoneRects[g].x1 - hud::kZoneRects[g].x0; }
 constexpr float ZoneH(int g) { return hud::kZoneRects[g].y1 - hud::kZoneRects[g].y0; }
@@ -238,14 +248,16 @@ constexpr Place DefaultPlace(int g) {
     switch (g) {
         case 0: return {kMargin, kMargin, kDefaultScale};                                              // tl
         case 1: return {float(kCanvasW) - kMargin - w, kMargin, kDefaultScale};                        // tr
-        case 2: return {kMargin, float(kCanvasH) - kMargin - h, kDefaultScale};                        // bl
+        case 2: return {float(kCanvasW) * 0.5f - kCrossCentreX * kDefaultScale, float(kCanvasH) - kMargin - h,
+                        kDefaultScale};                                                                  // bl: cross centred
         case 3: return {float(kCanvasW) - kMargin - w, float(kCanvasH) - kMargin - h, kDefaultScale};  // br
         default: return {(float(kCanvasW) - w) * 0.5f, float(kCanvasH) - kMargin - h, kDefaultScale};  // bc
     }
 }
 struct State {
     std::atomic<bool> on{true};  // the renderer also needs a second screen: without one nothing changes
-    std::atomic<unsigned> mask{(1u << 0) | (1u << 2)};  // tl + bl
+    std::atomic<unsigned> mask{(1u << 0) | (1u << 2) | (1u << 3)};  // tl + bl + br (bars, items, souls)
+    std::atomic<uint32_t> bg{0x14141au};                              // canvas background, 0xRRGGBB
     std::atomic<float> x[hud::kGroups], y[hud::kGroups], scale[hud::kGroups];
     State() {
         for (int i = 0; i < hud::kGroups; i++) {
@@ -267,6 +279,15 @@ inline bool Routing() {
     detail::State& s = detail::S();
     return s.on.load(std::memory_order_relaxed) && s.mask.load(std::memory_order_relaxed) != 0;
 }
+/** The background colour as 0..1 floats. */
+inline void Background(float rgb[3]) {
+    const uint32_t c = detail::S().bg.load(std::memory_order_relaxed);
+    rgb[0] = float((c >> 16) & 0xFF) / 255.0f;
+    rgb[1] = float((c >> 8) & 0xFF) / 255.0f;
+    rgb[2] = float(c & 0xFF) / 255.0f;
+}
+/** Where the four item slots (up, down, left, right) are on the canvas: out[i] = {x0, y0, x1, y1}, canvas pixels. */
+inline void ItemSlots(float out[4][4]);
 /** Whether zone g is shown on the second screen. */
 inline bool Has(int g) {
     return g >= 0 && g < hud::kGroups && (detail::S().mask.load(std::memory_order_relaxed) >> g & 1u) != 0;
@@ -275,6 +296,17 @@ inline Place Get(int g) {
     detail::State& s = detail::S();
     return {s.x[g].load(std::memory_order_relaxed), s.y[g].load(std::memory_order_relaxed),
             s.scale[g].load(std::memory_order_relaxed)};
+}
+
+inline void ItemSlots(float out[4][4]) {
+    const Place pl = Get(2);  // zone bl
+    const hud::Rect& zr = hud::kZoneRects[2];
+    for (int i = 0; i < 4; i++) {
+        out[i][0] = pl.x + (kSlotCx[i] - kSlotHalfW - zr.x0) * pl.scale;
+        out[i][1] = pl.y + (kSlotCy[i] - kSlotHalfH - zr.y0) * pl.scale;
+        out[i][2] = pl.x + (kSlotCx[i] + kSlotHalfW - zr.x0) * pl.scale;
+        out[i][3] = pl.y + (kSlotCy[i] + kSlotHalfH - zr.y0) * pl.scale;
+    }
 }
 
 /** "tl,bl" -> mask; "none" or empty -> 0. False if a name is not a zone (nothing changes then). */
@@ -307,6 +339,13 @@ inline bool SetFromSetting(const char* setting, const char* value) {
     detail::State& s = detail::S();
     if (!strcmp(setting, "hud2")) {
         s.on.store(value && atoi(value) != 0);
+        return true;
+    }
+    if (!strcmp(setting, "hud2_bg")) {
+        char* end = nullptr;
+        const unsigned long v = value ? strtoul(value, &end, 16) : 0;
+        if (!value || end == value || v > 0xFFFFFFul) return false;
+        s.bg.store(uint32_t(v));
         return true;
     }
     if (!strcmp(setting, "hud2_zones")) {

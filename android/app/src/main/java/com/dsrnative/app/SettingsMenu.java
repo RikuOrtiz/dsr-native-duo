@@ -583,9 +583,12 @@ public final class SettingsMenu {
         mBody.addView(hudReset, lpHud2);
 
         toggle("hud2", Strings.t("hud2_t"), Strings.t("hud2_n"), "1", "0", "1");
-        choice("hud2_zones", Strings.t("hud2_z_t"), null, new String[] {"tl,bl", "tl", "bl", "tl,bl,br"},
-                new String[] {Strings.t("hud2_z_both"), Strings.t("hud2_z_bars"), Strings.t("hud2_z_items"),
-                        Strings.t("hud2_z_all")}, "tl,bl");
+        choice("hud2_zones", Strings.t("hud2_z_t"), null, new String[] {"tl,bl,br", "tl,bl", "tl", "bl"},
+                new String[] {Strings.t("hud2_z_all"), Strings.t("hud2_z_both"), Strings.t("hud2_z_bars"),
+                        Strings.t("hud2_z_items")}, "tl,bl,br");
+        choice("hud2_bg", Strings.t("hud2_bg_t"), null, new String[] {"14141a", "000000", "1a0f0c", "0f1620"},
+                new String[] {Strings.t("hud2_bg_dark"), Strings.t("hud2_bg_black"), Strings.t("hud2_bg_ember"),
+                        Strings.t("hud2_bg_slate")}, "14141a");
 
         section(Strings.t("sec_quality"));
         // Settings with several levels first, then the on / off ones together.
@@ -2605,7 +2608,7 @@ public final class SettingsMenu {
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
             now = true;
-        } else if (key.equals("hud2") || key.equals("hud2_zones")) {
+        } else if (key.startsWith("hud2")) {
             SecondScreen.refresh();
             now = true;
         } else if (key.equals("keep_alive")) {

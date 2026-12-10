@@ -1343,8 +1343,32 @@ void JNICALL SecondScreenSet(JNIEnv* env, jclass, jobject surface) {
     LOGI(kTag, "second screen: window %p", static_cast<void*>(w));
 }
 
+// Touch on the second screen's item cross: bits 1 up, 2 down, 4 left, 8 right -> the D-pad.
+void JNICALL SecondScreenButtons(JNIEnv*, jclass, jint mask) {
+    uint64_t b = 0;
+    if (mask & 1) b |= dsr::input::kUp;
+    if (mask & 2) b |= dsr::input::kDown;
+    if (mask & 4) b |= dsr::input::kLeft;
+    if (mask & 8) b |= dsr::input::kRight;
+    dsr::input::SetSecondScreenButtons(b);
+}
+// The four item slots on the canvas (up, down, left, right: x0, y0, x1, y1) and the canvas size, for hit tests.
+jfloatArray JNICALL SecondScreenSlots(JNIEnv* env, jclass) {
+    float s[4][4];
+    dsr::hud2::ItemSlots(s);
+    float out[18];
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 4; k++) out[i * 4 + k] = s[i][k];
+    out[16] = float(dsr::hud2::kCanvasW);
+    out[17] = float(dsr::hud2::kCanvasH);
+    jfloatArray arr = env->NewFloatArray(18);
+    if (arr) env->SetFloatArrayRegion(arr, 0, 18, out);
+    return arr;
+}
+
 void JNICALL SecondScreenClear(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_win2_mutex);
+    dsr::input::SetSecondScreenButtons(0);  // no item key stays held
     ANativeWindow* w = g_win2;
     if (!w) return;
     dsr::video::SetSecondaryWindow(nullptr);  // the renderer drops its surface at its next frame
@@ -1381,8 +1405,10 @@ void StartSecondScreen(android_app* app) {
         {const_cast<char*>("nativeSet"), const_cast<char*>("(Landroid/view/Surface;)V"),
          reinterpret_cast<void*>(&SecondScreenSet)},
         {const_cast<char*>("nativeClear"), const_cast<char*>("()V"), reinterpret_cast<void*>(&SecondScreenClear)},
+        {const_cast<char*>("nativeButtons"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(&SecondScreenButtons)},
+        {const_cast<char*>("nativeSlots"), const_cast<char*>("()[F"), reinterpret_cast<void*>(&SecondScreenSlots)},
     };
-    if (env->RegisterNatives(cls, methods, 2) != JNI_OK || env->ExceptionCheck()) {
+    if (env->RegisterNatives(cls, methods, 4) != JNI_OK || env->ExceptionCheck()) {
         env->ExceptionClear();
         LOGW(kTag, "second screen: could not register natives");
         return;
